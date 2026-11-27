@@ -8,7 +8,7 @@ name: Tanikala Database Backup
         required: true
         type: string
       requested_by:
-        description: "User ID / email ng nag-request"
+        description: "User ID ng nag-request"
         required: false
         default: "manual"
         type: string
@@ -40,10 +40,24 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
     steps:
-      - name: Install curl
+      - name: Install tools and log helper
         run: |
+          set -euo pipefail
           apt-get update -y
-          apt-get install -y --no-install-recommends curl ca-certificates
+          apt-get install -y --no-install-recommends curl jq ca-certificates
+
+          cat > /usr/local/bin/patch_log <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          curl -sS --fail-with-body -X PATCH \
+            "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: return=minimal" \
+            -d "$1"
+          EOF
+          chmod +x /usr/local/bin/patch_log
 
       - name: Validate inputs
         run: |
@@ -59,12 +73,11 @@ jobs:
 
       - name: Mark log as running
         run: |
-          curl -sS --fail -X PATCH \
-            "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
-            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Content-Type: application/json" \
-            -d "{\"status\":\"running\",\"started_at\":\"$(date -u +%FT%TZ)\",\"workflow_run_url\":\"$RUN_URL\"}"
+          NOW=$(date -u +%FT%TZ)
+          patch_log "$(jq -n \
+            --arg now "$NOW" --arg url "$RUN_URL" --arg by "$REQUESTED_BY" \
+            '{status:"running", database_status:"running", updated_at:$now,
+              details:{source:"tanikala_admin_settings", workflow_run_url:$url, requested_by:$by}}')"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -129,19 +142,23 @@ jobs:
           FILE_NAME: ${{ steps.dump.outputs.name }}
           FILE_SIZE: ${{ steps.dump.outputs.size }}
         run: |
-          curl -sS --fail -X PATCH \
-            "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
-            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Content-Type: application/json" \
-            -d "{\"status\":\"completed\",\"file_name\":\"$FILE_NAME\",\"file_size_bytes\":$FILE_SIZE,\"completed_at\":\"$(date -u +%FT%TZ)\"}"
+          NOW=$(date -u +%FT%TZ)
+          patch_log "$(jq -n \
+            --arg now "$NOW" --arg url "$RUN_URL" --arg by "$REQUESTED_BY" \
+            --arg name "$FILE_NAME" --argjson size "$FILE_SIZE" \
+            '{status:"completed", database_status:"completed",
+              completed_at:$now, updated_at:$now, error_message:null,
+              details:{source:"tanikala_admin_settings", workflow_run_url:$url,
+                       requested_by:$by, file_name:$name, file_size_bytes:$size,
+                       artifact_retention_days:7}}')"
 
       - name: Mark log as failed
-        if: failure()
+        if: failure() || cancelled()
         run: |
-          curl -sS -X PATCH \
-            "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
-            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Content-Type: application/json" \
-            -d "{\"status\":\"failed\",\"error_message\":\"Workflow failed. See $RUN_URL\",\"completed_at\":\"$(date -u +%FT%TZ)\"}"
+          NOW=$(date -u +%FT%TZ)
+          patch_log "$(jq -n \
+            --arg now "$NOW" --arg url "$RUN_URL" --arg by "$REQUESTED_BY" \
+            '{status:"failed", database_status:"failed",
+              completed_at:$now, updated_at:$now,
+              error_message:("Backup workflow failed. See workflow run for details."),
+              details:{source:"tanikala_admin_settings", workflow_run_url:$url, requested_by:$by}}')" || true
