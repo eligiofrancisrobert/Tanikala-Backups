@@ -1,20 +1,71 @@
-
 name: Tanikala Database Backup
 
 "on":
   workflow_dispatch:
+    inputs:
+      backup_id:
+        description: "ID ng row sa system_backup_logs"
+        required: true
+        type: string
+      requested_by:
+        description: "User ID / email ng nag-request"
+        required: false
+        default: "manual"
+        type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: tanikala-database-backup
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   backup:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     container:
       image: postgres:17
 
+    env:
+      BACKUP_ID: ${{ inputs.backup_id }}
+      REQUESTED_BY: ${{ inputs.requested_by }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
     steps:
+      - name: Install curl
+        run: |
+          apt-get update -y
+          apt-get install -y --no-install-recommends curl ca-certificates
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          if ! [[ "$BACKUP_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "Invalid backup_id format (expected UUID)."
+            exit 1
+          fi
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY secret."
+            exit 1
+          fi
+
+      - name: Mark log as running
+        run: |
+          curl -sS --fail -X PATCH \
+            "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\":\"running\",\"started_at\":\"$(date -u +%FT%TZ)\",\"workflow_run_url\":\"$RUN_URL\"}"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -26,8 +77,8 @@ jobs:
             exit 1
           }
 
-      
       - name: Create database backup
+        id: dump
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
         run: |
@@ -50,7 +101,8 @@ jobs:
 
           mkdir -p backups/database
 
-          FILE="backups/database/tanikala-$(date -u +%Y%m%d-%H%M%S).dump"
+          NAME="tanikala-$(date -u +%Y%m%d-%H%M%S).dump"
+          FILE="backups/database/$NAME"
 
           pg_dump \
             --dbname="$SUPABASE_DB_URL" \
@@ -59,13 +111,37 @@ jobs:
             --no-acl \
             --file="$FILE"
 
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -c%s "$FILE")" >> "$GITHUB_OUTPUT"
           echo "Backup created successfully."
-
 
       - name: Upload backup artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tanikala-database-backup
+          name: tanikala-database-backup-${{ inputs.backup_id }}
           path: backups/database/*.dump
           retention-days: 7
           if-no-files-found: error
+
+      - name: Mark log as completed
+        if: success()
+        env:
+          FILE_NAME: ${{ steps.dump.outputs.name }}
+          FILE_SIZE: ${{ steps.dump.outputs.size }}
+        run: |
+          curl -sS --fail -X PATCH \
+            "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\":\"completed\",\"file_name\":\"$FILE_NAME\",\"file_size_bytes\":$FILE_SIZE,\"completed_at\":\"$(date -u +%FT%TZ)\"}"
+
+      - name: Mark log as failed
+        if: failure()
+        run: |
+          curl -sS -X PATCH \
+            "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\":\"failed\",\"error_message\":\"Workflow failed. See $RUN_URL\",\"completed_at\":\"$(date -u +%FT%TZ)\"}"
