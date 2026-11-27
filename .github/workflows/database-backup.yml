@@ -1,5 +1,5 @@
 
-name: Tanikala Database Backup
+name: Tanikala System Backup
 
 "on":
   workflow_dispatch:
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tanikala-database-backup
+  group: tanikala-system-backup
   cancel-in-progress: false
 
 defaults:
@@ -28,7 +28,7 @@ defaults:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     container:
       image: postgres:17
@@ -40,7 +40,7 @@ jobs:
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       RUN_ID: ${{ github.run_id }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      ARTIFACT_NAME: tanikala-database-backup-${{ inputs.backup_id }}
+      ARTIFACT_NAME: tanikala-system-backup-${{ inputs.backup_id }}
 
     steps:
       - name: Install tools and create log helper
@@ -48,7 +48,11 @@ jobs:
           set -euo pipefail
 
           apt-get update -y
-          apt-get install -y --no-install-recommends curl jq ca-certificates
+          apt-get install -y --no-install-recommends \
+            curl \
+            jq \
+            ca-certificates \
+            python3
 
           cat > /usr/local/bin/patch_log <<'EOF'
           #!/usr/bin/env bash
@@ -98,8 +102,11 @@ jobs:
             '{
               status: "running",
               database_status: "running",
+              storage_status: "running",
               started_at: $now,
+              completed_at: null,
               updated_at: $now,
+              error_message: null,
               workflow_run_id: ($run_id | tonumber),
               workflow_run_url: $url,
               details: {
@@ -112,16 +119,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify PostgreSQL Client
+      - name: Verify PostgreSQL and Python
         run: |
           set -euo pipefail
 
           pg_dump --version
+          python3 --version
 
           pg_dump --version | grep -q " 17\." || {
             echo "PostgreSQL 17 client is required."
             exit 1
           }
+
+          if [ ! -f ".github/scripts/backup-storage.py" ]; then
+            echo "Storage backup script not found."
+            exit 1
+          fi
 
       - name: Create database backup
         id: dump
@@ -166,76 +179,148 @@ jobs:
           echo "File: $NAME"
           echo "Size: $SIZE bytes"
 
-      - name: Upload database backup artifact
+      - name: Create Storage backup
+        id: storage
+        run: |
+          set -euo pipefail
+
+          export STORAGE_OUTPUT_DIR="backups/storage"
+
+          python3 .github/scripts/backup-storage.py
+
+          STORAGE_FILE=$(find backups/storage \
+            -maxdepth 1 \
+            -type f \
+            -name 'tanikala-storage-*.zip' \
+            -printf '%f\n' | sort | tail -n 1)
+
+          if [ -z "$STORAGE_FILE" ]; then
+            echo "Storage backup archive was not created."
+            exit 1
+          fi
+
+          STORAGE_PATH="backups/storage/$STORAGE_FILE"
+          STORAGE_SIZE=$(stat -c%s "$STORAGE_PATH")
+
+          if [ "$STORAGE_SIZE" -le 0 ]; then
+            echo "Storage backup archive is empty."
+            exit 1
+          fi
+
+          echo "name=$STORAGE_FILE" >> "$GITHUB_OUTPUT"
+          echo "size=$STORAGE_SIZE" >> "$GITHUB_OUTPUT"
+
+          echo "Storage backup created successfully."
+          echo "File: $STORAGE_FILE"
+          echo "Size: $STORAGE_SIZE bytes"
+
+      - name: Upload complete system backup artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: backups/database/*.dump
+          path: |
+            backups/database/*.dump
+            backups/storage/*.zip
           retention-days: 7
           if-no-files-found: error
 
       - name: Mark backup as completed
         if: success()
         env:
-          FILE_NAME: ${{ steps.dump.outputs.name }}
-          FILE_SIZE: ${{ steps.dump.outputs.size }}
+          DB_FILE_NAME: ${{ steps.dump.outputs.name }}
+          DB_FILE_SIZE: ${{ steps.dump.outputs.size }}
+          STORAGE_FILE_NAME: ${{ steps.storage.outputs.name }}
+          STORAGE_FILE_SIZE: ${{ steps.storage.outputs.size }}
         run: |
           set -euo pipefail
 
           NOW=$(date -u +%FT%TZ)
 
+          TOTAL_SIZE=$((DB_FILE_SIZE + STORAGE_FILE_SIZE))
+
           patch_log "$(jq -n \
             --arg now "$NOW" \
             --arg url "$RUN_URL" \
             --arg by "$REQUESTED_BY" \
-            --arg name "$FILE_NAME" \
+            --arg db_name "$DB_FILE_NAME" \
+            --arg storage_name "$STORAGE_FILE_NAME" \
             --arg artifact "$ARTIFACT_NAME" \
             --arg run_id "$RUN_ID" \
-            --argjson size "$FILE_SIZE" \
+            --argjson db_size "$DB_FILE_SIZE" \
+            --argjson storage_size "$STORAGE_FILE_SIZE" \
+            --argjson total_size "$TOTAL_SIZE" \
             '{
               status: "completed",
               database_status: "completed",
-              storage_status: "skipped",
+              storage_status: "completed",
               completed_at: $now,
               updated_at: $now,
               error_message: null,
               workflow_run_id: ($run_id | tonumber),
               workflow_run_url: $url,
               artifact_name: $artifact,
-              database_file_name: $name,
-              database_size_bytes: $size,
-              total_size_bytes: $size,
+              database_file_name: $db_name,
+              storage_archive_name: $storage_name,
+              database_size_bytes: $db_size,
+              storage_size_bytes: $storage_size,
+              total_size_bytes: $total_size,
               details: {
                 source: "tanikala_admin_settings",
                 requested_by: $by,
                 workflow_run_url: $url,
-                file_name: $name,
-                file_size_bytes: $size,
+                database_file_name: $db_name,
+                database_size_bytes: $db_size,
+                storage_archive_name: $storage_name,
+                storage_size_bytes: $storage_size,
+                total_size_bytes: $total_size,
                 artifact_name: $artifact,
                 artifact_retention_days: 7
               }
             }')"
 
-          echo "Backup log successfully updated."
+          echo "Complete system backup successfully recorded."
 
       - name: Mark backup as failed
         if: failure() || cancelled()
+        env:
+          DB_FILE_NAME: ${{ steps.dump.outputs.name }}
+          DB_FILE_SIZE: ${{ steps.dump.outputs.size }}
+          STORAGE_FILE_NAME: ${{ steps.storage.outputs.name }}
+          STORAGE_FILE_SIZE: ${{ steps.storage.outputs.size }}
         run: |
           NOW=$(date -u +%FT%TZ)
+
+          DB_STATUS="failed"
+          STORAGE_STATUS="failed"
+
+          if [ -n "$DB_FILE_NAME" ] && [ -n "$DB_FILE_SIZE" ]; then
+            DB_STATUS="completed"
+          fi
+
+          if [ -n "$STORAGE_FILE_NAME" ] && [ -n "$STORAGE_FILE_SIZE" ]; then
+            STORAGE_STATUS="completed"
+          fi
 
           patch_log "$(jq -n \
             --arg now "$NOW" \
             --arg url "$RUN_URL" \
             --arg by "$REQUESTED_BY" \
             --arg run_id "$RUN_ID" \
+            --arg db_status "$DB_STATUS" \
+            --arg storage_status "$STORAGE_STATUS" \
+            --arg db_name "$DB_FILE_NAME" \
+            --arg storage_name "$STORAGE_FILE_NAME" \
             '{
               status: "failed",
-              database_status: "failed",
+              database_status: $db_status,
+              storage_status: $storage_status,
               completed_at: $now,
               updated_at: $now,
-              error_message: "Backup workflow failed. See GitHub Actions run for details.",
+              error_message: "System backup workflow failed. See GitHub Actions run for details.",
               workflow_run_id: ($run_id | tonumber),
               workflow_run_url: $url,
+              database_file_name: (if $db_name == "" then null else $db_name end),
+              storage_archive_name: (if $storage_name == "" then null else $storage_name end),
               details: {
                 source: "tanikala_admin_settings",
                 requested_by: $by,
