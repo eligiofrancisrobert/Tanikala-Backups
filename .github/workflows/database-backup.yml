@@ -1,3 +1,4 @@
+
 name: Tanikala Database Backup
 
 "on":
@@ -37,18 +38,22 @@ jobs:
       REQUESTED_BY: ${{ inputs.requested_by }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      RUN_ID: ${{ github.run_id }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      ARTIFACT_NAME: tanikala-database-backup-${{ inputs.backup_id }}
 
     steps:
-      - name: Install tools and log helper
+      - name: Install tools and create log helper
         run: |
           set -euo pipefail
+
           apt-get update -y
           apt-get install -y --no-install-recommends curl jq ca-certificates
 
           cat > /usr/local/bin/patch_log <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+
           curl -sS --fail-with-body -X PATCH \
             "$SUPABASE_URL/rest/v1/system_backup_logs?id=eq.$BACKUP_ID" \
             -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
@@ -57,34 +62,62 @@ jobs:
             -H "Prefer: return=minimal" \
             -d "$1"
           EOF
+
           chmod +x /usr/local/bin/patch_log
 
-      - name: Validate inputs
+      - name: Validate inputs and secrets
         run: |
           set -euo pipefail
-          if ! [[ "$BACKUP_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
-            echo "Invalid backup_id format (expected UUID)."
-            exit 1
-          fi
-          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
-            echo "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY secret."
+
+          if ! [[ "$BACKUP_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "Invalid backup_id. Expected UUID."
             exit 1
           fi
 
-      - name: Mark log as running
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "Missing Supabase API secrets."
+            exit 1
+          fi
+
+          if [ -z "$REQUESTED_BY" ]; then
+            echo "Missing requested_by."
+            exit 1
+          fi
+
+      - name: Mark backup as running
         run: |
+          set -euo pipefail
+
           NOW=$(date -u +%FT%TZ)
+
           patch_log "$(jq -n \
-            --arg now "$NOW" --arg url "$RUN_URL" --arg by "$REQUESTED_BY" \
-            '{status:"running", database_status:"running", updated_at:$now,
-              details:{source:"tanikala_admin_settings", workflow_run_url:$url, requested_by:$by}}')"
+            --arg now "$NOW" \
+            --arg url "$RUN_URL" \
+            --arg by "$REQUESTED_BY" \
+            --arg run_id "$RUN_ID" \
+            '{
+              status: "running",
+              database_status: "running",
+              started_at: $now,
+              updated_at: $now,
+              workflow_run_id: ($run_id | tonumber),
+              workflow_run_url: $url,
+              details: {
+                source: "tanikala_admin_settings",
+                requested_by: $by,
+                workflow_run_url: $url
+              }
+            }')"
 
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Verify PostgreSQL Client
         run: |
+          set -euo pipefail
+
           pg_dump --version
+
           pg_dump --version | grep -q " 17\." || {
             echo "PostgreSQL 17 client is required."
             exit 1
@@ -107,7 +140,7 @@ jobs:
               echo "Connection string format verified."
               ;;
             *)
-              echo "ERROR: SUPABASE_DB_URL must start with postgresql:// or postgres://"
+              echo "Invalid database connection string format."
               exit 1
               ;;
           esac
@@ -124,41 +157,88 @@ jobs:
             --no-acl \
             --file="$FILE"
 
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "size=$(stat -c%s "$FILE")" >> "$GITHUB_OUTPUT"
-          echo "Backup created successfully."
+          SIZE=$(stat -c%s "$FILE")
 
-      - name: Upload backup artifact
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+          echo "Database backup created successfully."
+          echo "File: $NAME"
+          echo "Size: $SIZE bytes"
+
+      - name: Upload database backup artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tanikala-database-backup-${{ inputs.backup_id }}
+          name: ${{ env.ARTIFACT_NAME }}
           path: backups/database/*.dump
           retention-days: 7
           if-no-files-found: error
 
-      - name: Mark log as completed
+      - name: Mark backup as completed
         if: success()
         env:
           FILE_NAME: ${{ steps.dump.outputs.name }}
           FILE_SIZE: ${{ steps.dump.outputs.size }}
         run: |
-          NOW=$(date -u +%FT%TZ)
-          patch_log "$(jq -n \
-            --arg now "$NOW" --arg url "$RUN_URL" --arg by "$REQUESTED_BY" \
-            --arg name "$FILE_NAME" --argjson size "$FILE_SIZE" \
-            '{status:"completed", database_status:"completed",
-              completed_at:$now, updated_at:$now, error_message:null,
-              details:{source:"tanikala_admin_settings", workflow_run_url:$url,
-                       requested_by:$by, file_name:$name, file_size_bytes:$size,
-                       artifact_retention_days:7}}')"
+          set -euo pipefail
 
-      - name: Mark log as failed
+          NOW=$(date -u +%FT%TZ)
+
+          patch_log "$(jq -n \
+            --arg now "$NOW" \
+            --arg url "$RUN_URL" \
+            --arg by "$REQUESTED_BY" \
+            --arg name "$FILE_NAME" \
+            --arg artifact "$ARTIFACT_NAME" \
+            --arg run_id "$RUN_ID" \
+            --argjson size "$FILE_SIZE" \
+            '{
+              status: "completed",
+              database_status: "completed",
+              storage_status: "skipped",
+              completed_at: $now,
+              updated_at: $now,
+              error_message: null,
+              workflow_run_id: ($run_id | tonumber),
+              workflow_run_url: $url,
+              artifact_name: $artifact,
+              database_file_name: $name,
+              database_size_bytes: $size,
+              total_size_bytes: $size,
+              details: {
+                source: "tanikala_admin_settings",
+                requested_by: $by,
+                workflow_run_url: $url,
+                file_name: $name,
+                file_size_bytes: $size,
+                artifact_name: $artifact,
+                artifact_retention_days: 7
+              }
+            }')"
+
+          echo "Backup log successfully updated."
+
+      - name: Mark backup as failed
         if: failure() || cancelled()
         run: |
           NOW=$(date -u +%FT%TZ)
+
           patch_log "$(jq -n \
-            --arg now "$NOW" --arg url "$RUN_URL" --arg by "$REQUESTED_BY" \
-            '{status:"failed", database_status:"failed",
-              completed_at:$now, updated_at:$now,
-              error_message:("Backup workflow failed. See workflow run for details."),
-              details:{source:"tanikala_admin_settings", workflow_run_url:$url, requested_by:$by}}')" || true
+            --arg now "$NOW" \
+            --arg url "$RUN_URL" \
+            --arg by "$REQUESTED_BY" \
+            --arg run_id "$RUN_ID" \
+            '{
+              status: "failed",
+              database_status: "failed",
+              completed_at: $now,
+              updated_at: $now,
+              error_message: "Backup workflow failed. See GitHub Actions run for details.",
+              workflow_run_id: ($run_id | tonumber),
+              workflow_run_url: $url,
+              details: {
+                source: "tanikala_admin_settings",
+                requested_by: $by,
+                workflow_run_url: $url
+              }
+            }')" || true
