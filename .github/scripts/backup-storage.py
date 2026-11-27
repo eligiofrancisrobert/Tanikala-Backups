@@ -2,7 +2,6 @@
 import json
 import os
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -25,11 +24,13 @@ BUCKETS = [
     "warehouse-inventory-photos",
 ]
 
-OUTPUT_DIR = Path("backups/storage")
-PAGE_SIZE = 1000
+OUTPUT_DIR = Path(
+    os.environ.get("STORAGE_OUTPUT_DIR", "backups/storage")
+)
+
+PAGE_SIZE = 100
 MAX_WORKERS = 4
 MAX_RETRIES = 3
-
 
 def api_request(url, method="GET", body=None):
     headers = {
@@ -43,16 +44,16 @@ def api_request(url, method="GET", body=None):
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
 
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers=headers,
-        method=method,
-    )
-
     last_error = None
 
     for attempt in range(1, MAX_RETRIES + 1):
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method=method,
+        )
+
         try:
             with urllib.request.urlopen(request, timeout=180) as response:
                 return response.read()
@@ -112,7 +113,6 @@ def build_object_path(prefix, name):
         path = f"{prefix}{name}"
 
     path = path.lstrip("/")
-
     safe_path = PurePosixPath(path)
 
     if (
