@@ -14,6 +14,9 @@ name: Tanikala System Backup
         default: "manual"
         type: string
 
+  schedule:
+    - cron: "0 18 * * *"
+
 permissions:
   contents: read
 
@@ -40,7 +43,6 @@ jobs:
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       RUN_ID: ${{ github.run_id }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      ARTIFACT_NAME: tanikala-system-backup-${{ inputs.backup_id }}
 
     steps:
       - name: Install tools and create log helper
@@ -69,24 +71,75 @@ jobs:
 
           chmod +x /usr/local/bin/patch_log
 
-      - name: Validate inputs and secrets
+      - name: Prepare backup log
         run: |
           set -euo pipefail
-
-          if ! [[ "$BACKUP_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
-            echo "Invalid backup_id. Expected UUID."
-            exit 1
-          fi
 
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
             echo "Missing Supabase API secrets."
             exit 1
           fi
 
-          if [ -z "$REQUESTED_BY" ]; then
-            echo "Missing requested_by."
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! [[ "$BACKUP_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+              echo "Invalid manual backup_id."
+              exit 1
+            fi
+
+            if [ -z "$REQUESTED_BY" ]; then
+              REQUESTED_BY="manual"
+            fi
+
+            BACKUP_SOURCE="tanikala_admin_settings"
+
+            echo "Manual backup detected."
+          elif [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            echo "Scheduled automatic backup detected."
+
+            RESPONSE=$(curl -sS --fail-with-body \
+              -X POST \
+              "$SUPABASE_URL/rest/v1/system_backup_logs" \
+              -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+              -H "Content-Type: application/json" \
+              -H "Prefer: return=representation" \
+              -d '{
+                "backup_type": "automatic",
+                "status": "pending",
+                "database_status": "pending",
+                "storage_status": "pending",
+                "details": {
+                  "source": "github_actions_schedule",
+                  "schedule": "daily",
+                  "schedule_time": "02:00 Asia/Manila"
+                }
+              }')
+
+            BACKUP_ID=$(echo "$RESPONSE" | jq -r \
+              'if type == "array" then .[0].id else .id end')
+
+            if ! [[ "$BACKUP_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+              echo "Failed to create automatic backup log."
+              exit 1
+            fi
+
+            REQUESTED_BY="automatic-schedule"
+            BACKUP_SOURCE="github_actions_schedule"
+
+            echo "Automatic backup log created: $BACKUP_ID"
+          else
+            echo "Unsupported workflow event: $GITHUB_EVENT_NAME"
             exit 1
           fi
+
+          ARTIFACT_NAME="tanikala-system-backup-${BACKUP_ID}"
+
+          {
+            echo "BACKUP_ID=$BACKUP_ID"
+            echo "REQUESTED_BY=$REQUESTED_BY"
+            echo "BACKUP_SOURCE=$BACKUP_SOURCE"
+            echo "ARTIFACT_NAME=$ARTIFACT_NAME"
+          } >> "$GITHUB_ENV"
 
       - name: Mark backup as running
         run: |
@@ -98,6 +151,7 @@ jobs:
             --arg now "$NOW" \
             --arg url "$RUN_URL" \
             --arg by "$REQUESTED_BY" \
+            --arg source "$BACKUP_SOURCE" \
             --arg run_id "$RUN_ID" \
             '{
               status: "running",
@@ -110,7 +164,7 @@ jobs:
               workflow_run_id: ($run_id | tonumber),
               workflow_run_url: $url,
               details: {
-                source: "tanikala_admin_settings",
+                source: $source,
                 requested_by: $by,
                 workflow_run_url: $url
               }
@@ -242,6 +296,7 @@ jobs:
             --arg now "$NOW" \
             --arg url "$RUN_URL" \
             --arg by "$REQUESTED_BY" \
+            --arg source "$BACKUP_SOURCE" \
             --arg db_name "$DB_FILE_NAME" \
             --arg storage_name "$STORAGE_FILE_NAME" \
             --arg artifact "$ARTIFACT_NAME" \
@@ -265,7 +320,7 @@ jobs:
               storage_size_bytes: $storage_size,
               total_size_bytes: $total_size,
               details: {
-                source: "tanikala_admin_settings",
+                source: $source,
                 requested_by: $by,
                 workflow_run_url: $url,
                 database_file_name: $db_name,
@@ -288,6 +343,13 @@ jobs:
           STORAGE_FILE_NAME: ${{ steps.storage.outputs.name }}
           STORAGE_FILE_SIZE: ${{ steps.storage.outputs.size }}
         run: |
+          set -euo pipefail
+
+          if [ -z "${BACKUP_ID:-}" ]; then
+            echo "No backup log ID available. Cannot update backup status."
+            exit 0
+          fi
+
           NOW=$(date -u +%FT%TZ)
 
           DB_STATUS="failed"
@@ -305,6 +367,7 @@ jobs:
             --arg now "$NOW" \
             --arg url "$RUN_URL" \
             --arg by "$REQUESTED_BY" \
+            --arg source "${BACKUP_SOURCE:-unknown}" \
             --arg run_id "$RUN_ID" \
             --arg db_status "$DB_STATUS" \
             --arg storage_status "$STORAGE_STATUS" \
@@ -322,7 +385,7 @@ jobs:
               database_file_name: (if $db_name == "" then null else $db_name end),
               storage_archive_name: (if $storage_name == "" then null else $storage_name end),
               details: {
-                source: "tanikala_admin_settings",
+                source: $source,
                 requested_by: $by,
                 workflow_run_url: $url
               }
