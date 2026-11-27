@@ -26,6 +26,7 @@ jobs:
             exit 1
           }
 
+      
       - name: Create database backup
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
@@ -37,17 +38,29 @@ jobs:
             exit 1
           fi
 
+          case "$SUPABASE_DB_URL" in
+            postgresql://*|postgres://*)
+              echo "Connection string format verified."
+              ;;
+            *)
+              echo "ERROR: SUPABASE_DB_URL must start with postgresql:// or postgres://"
+              exit 1
+              ;;
+          esac
+
           mkdir -p backups/database
 
           FILE="backups/database/tanikala-$(date -u +%Y%m%d-%H%M%S).dump"
 
-          pg_dump "$SUPABASE_DB_URL" \
+          pg_dump \
+            --dbname="$SUPABASE_DB_URL" \
             --format=custom \
             --no-owner \
             --no-acl \
             --file="$FILE"
 
           echo "Backup created successfully."
+
 
       - name: Upload backup artifact
         uses: actions/upload-artifact@v4
