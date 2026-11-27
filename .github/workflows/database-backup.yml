@@ -1,7 +1,7 @@
 
 name: Tanikala Database Backup
 
-on:
+"on":
   workflow_dispatch:
 
 permissions:
