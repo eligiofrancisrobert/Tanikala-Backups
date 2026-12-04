@@ -51,16 +51,16 @@ jobs:
           set -euo pipefail
 
           if [ -z "$DATABASE_URL" ]; then
-            echo "PRODUCTION_SUPABASE_DB_URL is missing."
+            echo "Production database secret is missing."
             exit 1
           fi
 
           if [[ "$DATABASE_URL" != *"atatxxwupdohxznwilak"* ]]; then
-            echo "Safety check failed: database URL is not the expected production connection."
+            echo "Production database validation failed."
             exit 1
           fi
 
-          echo "Production database target verified."
+          echo "Production target verified."
 
       - name: Validate recovery inputs
         shell: bash
@@ -72,25 +72,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          [[ "$RESTORE_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || {
-            echo "Invalid restore ID."
-            exit 1
-          }
-
-          [[ "$BACKUP_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || {
-            echo "Invalid backup ID."
-            exit 1
-          }
-
-          [[ "$REQUESTED_BY" =~ ^[0-9a-fA-F-]{36}$ ]] || {
-            echo "Invalid requested_by UUID."
-            exit 1
-          }
-
-          [[ "$BACKUP_RUN_ID" =~ ^[0-9]+$ ]] || {
-            echo "Invalid backup workflow run ID."
-            exit 1
-          }
+          [[ "$RESTORE_ID" =~ ^[0-9a-fA-F-]{36}$ ]]
+          [[ "$BACKUP_ID" =~ ^[0-9a-fA-F-]{36}$ ]]
+          [[ "$REQUESTED_BY" =~ ^[0-9a-fA-F-]{36}$ ]]
+          [[ "$BACKUP_RUN_ID" =~ ^[0-9]+$ ]]
 
           echo "Recovery inputs validated."
 
@@ -111,29 +96,37 @@ jobs:
 
           if [ "${#DUMPS[@]}" -ne 1 ]; then
             echo "Expected exactly one database dump."
-            find ./backup -maxdepth 3 -type f
             exit 1
           fi
 
           DUMP_FILE="${DUMPS[0]}"
 
-          echo "Found database dump: $DUMP_FILE"
-
           pg_restore --list "$DUMP_FILE" > /tmp/backup-toc.txt
 
           if ! grep -q "TABLE DATA public" /tmp/backup-toc.txt; then
-            echo "The archive does not contain public table data."
+            echo "Public table data not found."
             exit 1
           fi
 
-          echo "Database dump validation successful."
+          # The operational recovery logs must not be overwritten
+          # by an older database dump.
+          if grep -Eq 'TABLE public system_restore_logs|TABLE DATA public system_restore_logs|TABLE public system_backup_logs|TABLE DATA public system_backup_logs' /tmp/backup-toc.txt; then
+            echo "The dump contains operational backup/restore logs."
+            echo "This workflow requires a dump that excludes these tables."
+            exit 1
+          fi
 
-      - name: Mark recovery as running
+          echo "Database dump validated."
+
+      - name: Validate backup and recovery records
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
           RESTORE_ID: ${{ inputs.restore_id }}
           BACKUP_ID: ${{ inputs.backup_id }}
+          BACKUP_RUN_ID: ${{ inputs.backup_workflow_run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          REQUESTED_BY: ${{ inputs.requested_by }}
         run: |
           set -euo pipefail
 
@@ -141,43 +134,65 @@ jobs:
             -v ON_ERROR_STOP=1 \
             -v restore_id="$RESTORE_ID" \
             -v backup_id="$BACKUP_ID" \
-            -c "
-              UPDATE public.system_restore_logs
-              SET
-                status = 'running',
-                database_status = 'running',
-                started_at = NOW(),
-                updated_at = NOW(),
-                details = COALESCE(details, '{}'::jsonb)
-                  || jsonb_build_object(
-                    'target', 'production',
-                    'restore_scope', 'public',
-                    'workflow', 'database-restore-production.yml'
-                  )
-              WHERE id = :'restore_id'::uuid
-                AND backup_id = :'backup_id'::uuid
-                AND status = 'pending';
-            "
+            -v backup_run_id="$BACKUP_RUN_ID" \
+            -v artifact_name="$ARTIFACT_NAME" \
+            -v requested_by="$REQUESTED_BY" <<'SQL'
 
-          echo "Recovery log updated."
+          SELECT 1
+          FROM public.system_backup_logs b
+          JOIN public.system_restore_logs r
+            ON r.backup_id = b.id
+          WHERE r.id = :'restore_id'::uuid
+            AND b.id = :'backup_id'::uuid
+            AND b.status = 'completed'
+            AND b.database_status = 'completed'
+            AND b.workflow_run_id = :'backup_run_id'::bigint
+            AND b.artifact_name = :'artifact_name'
+            AND r.requested_by = :'requested_by'::uuid
+            AND r.status = 'pending'
+          \gset
 
-      - name: Remove restore log foreign key dependency
+          SQL
+
+          echo "Backup and recovery records validated."
+
+      - name: Mark recovery as running
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+          RESTORE_ID: ${{ inputs.restore_id }}
         run: |
           set -euo pipefail
 
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 \
-            -c "
-              ALTER TABLE IF EXISTS public.system_restore_logs
-              DROP CONSTRAINT IF EXISTS system_restore_logs_backup_id_fkey;
-            "
+            -v restore_id="$RESTORE_ID" <<'SQL'
 
-          echo "Restore log foreign key dependency cleared."
+          UPDATE public.system_restore_logs
+          SET
+            status = 'running',
+            database_status = 'running',
+            started_at = NOW(),
+            updated_at = NOW(),
+            details = COALESCE(details, '{}'::jsonb)
+              || jsonb_build_object(
+                'target', 'production',
+                'restore_scope', 'public',
+                'workflow', 'database-restore-production.yml'
+              )
+          WHERE id = :'restore_id'::uuid
+            AND status = 'pending';
 
-      - name: Restore public schema to production
+          DO $$
+          BEGIN
+            IF NOT FOUND THEN
+              RAISE EXCEPTION 'Recovery log was not updated.';
+            END IF;
+          END $$;
+
+          SQL
+
+      - name: Restore public schema
         id: restore
         shell: bash
         env:
@@ -190,8 +205,6 @@ jobs:
           pg_restore \
             --dbname="$DATABASE_URL" \
             --schema=public \
-            --clean \
-            --if-exists \
             --no-owner \
             --no-privileges \
             --exit-on-error \
@@ -199,7 +212,7 @@ jobs:
             --verbose \
             "$DUMP_FILE"
 
-          echo "Production public schema restore completed."
+          echo "Public schema restore completed."
 
       - name: Update recovery result
         if: always()
@@ -211,41 +224,28 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "$DATABASE_URL" ]; then
-            echo "Production database URL unavailable; cannot update recovery log."
-            exit 1
-          fi
-
           if [ "$RESTORE_OUTCOME" = "success" ]; then
-            psql "$DATABASE_URL" \
-              -v ON_ERROR_STOP=1 \
-              -v restore_id="$RESTORE_ID" \
-              -c "
-                UPDATE public.system_restore_logs
-                SET
-                  status = 'completed',
-                  database_status = 'completed',
-                  completed_at = NOW(),
-                  updated_at = NOW(),
-                  error_message = NULL
-                WHERE id = :'restore_id'::uuid;
-              "
-
-            echo "Recovery marked completed."
+            STATUS="completed"
           else
-            psql "$DATABASE_URL" \
-              -v ON_ERROR_STOP=1 \
-              -v restore_id="$RESTORE_ID" \
-              -c "
-                UPDATE public.system_restore_logs
-                SET
-                  status = 'failed',
-                  database_status = 'failed',
-                  completed_at = NOW(),
-                  updated_at = NOW(),
-                  error_message = 'Production restore workflow failed. Check GitHub Actions logs.'
-                WHERE id = :'restore_id'::uuid;
-              "
-
-            echo "Recovery marked failed."
+            STATUS="failed"
           fi
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v restore_id="$RESTORE_ID" \
+            -v status="$STATUS" <<'SQL'
+
+          UPDATE public.system_restore_logs
+          SET
+            status = :'status',
+            database_status = :'status',
+            completed_at = NOW(),
+            updated_at = NOW(),
+            error_message = CASE
+              WHEN :'status' = 'failed'
+              THEN 'Production restore workflow failed. Check GitHub Actions logs.'
+              ELSE NULL
+            END
+          WHERE id = :'restore_id'::uuid;
+
+          SQL
