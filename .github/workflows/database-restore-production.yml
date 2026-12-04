@@ -87,7 +87,7 @@ jobs:
           github-token: ${{ secrets.TANIKALA_RECOVERY_TOKEN }}
           path: ./backup
 
-      - name: Validate database dump
+      - name: Validate and filter database dump
         shell: bash
         run: |
           set -euo pipefail
@@ -96,6 +96,7 @@ jobs:
 
           if [ "${#DUMPS[@]}" -ne 1 ]; then
             echo "Expected exactly one database dump."
+            find ./backup -maxdepth 3 -type f
             exit 1
           fi
 
@@ -108,15 +109,52 @@ jobs:
             exit 1
           fi
 
-          # The operational recovery logs must not be overwritten
-          # by an older database dump.
-          if grep -Eq 'TABLE public system_restore_logs|TABLE DATA public system_restore_logs|TABLE public system_backup_logs|TABLE DATA public system_backup_logs' /tmp/backup-toc.txt; then
-            echo "The dump contains operational backup/restore logs."
-            echo "This workflow requires a dump that excludes these tables."
+          if ! grep -Eq ' TABLE public system_backup_logs ' /tmp/backup-toc.txt; then
+            echo "Expected system_backup_logs table entry was not found."
+            exit 1
+          fi
+
+          if ! grep -Eq ' TABLE DATA public system_backup_logs ' /tmp/backup-toc.txt; then
+            echo "Expected system_backup_logs data entry was not found."
+            exit 1
+          fi
+
+          # Exclude operational backup and restore logs, including
+          # their indexes, constraints, policies, and RLS entries.
+          awk '
+            /^[0-9]+;/ {
+              entry = $0
+
+              if (
+                entry ~ / (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_backup_logs([[:space:]]|$)/ ||
+                entry ~ / INDEX public idx_system_backup_logs_[^[:space:]]+/ ||
+                entry ~ / (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_restore_logs([[:space:]]|$)/
+              ) {
+                print ";" entry
+                next
+              }
+            }
+
+            { print }
+          ' /tmp/backup-toc.txt > /tmp/backup-toc-filtered.txt
+
+          if grep -Eq ' (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_backup_logs([[:space:]]|$)| INDEX public idx_system_backup_logs_' /tmp/backup-toc-filtered.txt; then
+            echo "Failed to exclude system_backup_logs entries."
+            exit 1
+          fi
+
+          if grep -Eq ' (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_restore_logs([[:space:]]|$)' /tmp/backup-toc-filtered.txt; then
+            echo "Failed to exclude system_restore_logs entries."
             exit 1
           fi
 
           echo "Database dump validated."
+          echo "Operational log tables will be preserved."
+
+          echo "Filtered TOC entries:"
+          grep -E 'system_backup_logs|system_restore_logs' /tmp/backup-toc-filtered.txt || true
+
+          echo "DUMP_FILE=$DUMP_FILE" >> "$GITHUB_ENV"
 
       - name: Validate backup and recovery records
         shell: bash
@@ -138,23 +176,30 @@ jobs:
             -v artifact_name="$ARTIFACT_NAME" \
             -v requested_by="$REQUESTED_BY" <<'SQL'
 
-          SELECT 1
-          FROM public.system_backup_logs b
-          JOIN public.system_restore_logs r
-            ON r.backup_id = b.id
-          WHERE r.id = :'restore_id'::uuid
-            AND b.id = :'backup_id'::uuid
-            AND b.status = 'completed'
-            AND b.database_status = 'completed'
-            AND b.workflow_run_id = :'backup_run_id'::bigint
-            AND b.artifact_name = :'artifact_name'
-            AND r.requested_by = :'requested_by'::uuid
-            AND r.status = 'pending'
+          SELECT EXISTS (
+            SELECT 1
+            FROM public.system_backup_logs b
+            JOIN public.system_restore_logs r
+              ON r.backup_id = b.id
+            WHERE r.id = :'restore_id'::uuid
+              AND b.id = :'backup_id'::uuid
+              AND b.status = 'completed'
+              AND b.database_status = 'completed'
+              AND b.workflow_run_id = :'backup_run_id'::bigint
+              AND b.artifact_name = :'artifact_name'
+              AND r.requested_by = :'requested_by'::uuid
+              AND r.status = 'pending'
+          ) AS valid
           \gset
 
-          SQL
+          \if :valid
+            \echo 'Backup and recovery records validated.'
+          \else
+            \echo 'Backup or recovery record validation failed.'
+            \quit 1
+          \endif
 
-          echo "Backup and recovery records validated."
+          SQL
 
       - name: Mark recovery as running
         shell: bash
@@ -168,27 +213,33 @@ jobs:
             -v ON_ERROR_STOP=1 \
             -v restore_id="$RESTORE_ID" <<'SQL'
 
-          UPDATE public.system_restore_logs
-          SET
-            status = 'running',
-            database_status = 'running',
-            started_at = NOW(),
-            updated_at = NOW(),
-            details = COALESCE(details, '{}'::jsonb)
-              || jsonb_build_object(
-                'target', 'production',
-                'restore_scope', 'public',
-                'workflow', 'database-restore-production.yml'
-              )
-          WHERE id = :'restore_id'::uuid
-            AND status = 'pending';
+          WITH updated AS (
+            UPDATE public.system_restore_logs
+            SET
+              status = 'running',
+              database_status = 'running',
+              started_at = NOW(),
+              updated_at = NOW(),
+              details = COALESCE(details, '{}'::jsonb)
+                || jsonb_build_object(
+                  'target', 'production',
+                  'restore_scope', 'public',
+                  'workflow', 'database-restore-production.yml'
+                )
+            WHERE id = :'restore_id'::uuid
+              AND status = 'pending'
+            RETURNING id
+          )
+          SELECT (COUNT(*) = 1) AS updated
+          FROM updated
+          \gset
 
-          DO $$
-          BEGIN
-            IF NOT FOUND THEN
-              RAISE EXCEPTION 'Recovery log was not updated.';
-            END IF;
-          END $$;
+          \if :updated
+            \echo 'Recovery marked as running.'
+          \else
+            \echo 'Could not mark recovery as running.'
+            \quit 1
+          \endif
 
           SQL
 
@@ -200,11 +251,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          DUMP_FILE="$(find ./backup -type f -name '*.dump' -print -quit)"
-
           pg_restore \
             --dbname="$DATABASE_URL" \
             --schema=public \
+            --use-list=/tmp/backup-toc-filtered.txt \
+            --clean \
+            --if-exists \
             --no-owner \
             --no-privileges \
             --exit-on-error \
