@@ -1,0 +1,113 @@
+
+name: Tanikala Database Restore (Staging)
+
+on:
+  workflow_dispatch:
+    inputs:
+      backup_workflow_run_id:
+        description: "Original backup workflow run ID"
+        required: true
+        type: string
+      artifact_name:
+        description: "Exact backup artifact name"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: tanikala-staging-restore
+  cancel-in-progress: false
+
+jobs:
+  restore-database:
+    name: Restore Staging Database
+    runs-on: ubuntu-latest
+    container:
+      image: postgres:17
+
+    steps:
+      - name: Validate staging target
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DATABASE_URL" ]; then
+            echo "STAGING_SUPABASE_DB_URL is missing."
+            exit 1
+          fi
+
+          if [[ "$DATABASE_URL" != *"postgres.lpqdczhptbemqddmznsy"* ]]; then
+            echo "Safety check failed: database URL is not the expected staging connection."
+            exit 1
+          fi
+
+          echo "Staging database target verified."
+
+      - name: Download selected backup artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.backup_workflow_run_id }}
+          github-token: ${{ secrets.GITHUB_BACKUP_TOKEN }}
+          path: ./backup
+
+      - name: Validate database dump
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t DUMPS < <(find ./backup -type f -name "*.dump")
+
+          if [ "${#DUMPS[@]}" -ne 1 ]; then
+            echo "Expected exactly one database dump."
+            find ./backup -maxdepth 3 -type f
+            exit 1
+          fi
+
+          DUMP_FILE="${DUMPS[0]}"
+
+          echo "Found database dump: $DUMP_FILE"
+
+          pg_restore --list "$DUMP_FILE" > /tmp/backup-toc.txt
+
+          if ! grep -q "TABLE DATA public" /tmp/backup-toc.txt; then
+            echo "The archive does not contain public table data."
+            exit 1
+          fi
+
+          echo "Database dump validation successful."
+
+      - name: Restore public schema to staging
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+
+          DUMP_FILE="$(find ./backup -type f -name '*.dump' -print -quit)"
+
+          pg_restore \
+            --dbname="$DATABASE_URL" \
+            --schema=public \
+            --clean \
+            --if-exists \
+            --no-owner \
+            --no-privileges \
+            --exit-on-error \
+            --single-transaction \
+            --verbose \
+            "$DUMP_FILE"
+
+          echo "Staging public schema restore completed."
+
+      - name: Restore summary
+        if: success()
+        run: |
+          echo "Database restore completed successfully."
+          echo "Target: STAGING"
+          echo "Scope: public schema only"
