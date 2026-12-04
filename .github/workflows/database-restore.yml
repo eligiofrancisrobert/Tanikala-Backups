@@ -53,7 +53,7 @@ jobs:
         with:
           name: ${{ inputs.artifact_name }}
           run-id: ${{ inputs.backup_workflow_run_id }}
-          github-token: ${{ secrets.GITHUB_BACKUP_TOKEN }}
+          github-token: ${{ secrets.TANIKALA_RECOVERY_TOKEN }}
           path: ./backup
 
       - name: Validate database dump
