@@ -43,6 +43,32 @@ jobs:
       image: postgres:17
 
     steps:
+      - name: Record workflow run
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+          RESTORE_ID: ${{ inputs.restore_id }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v restore_id="$RESTORE_ID" \
+            -v run_id="$RUN_ID" \
+            -v run_url="$SERVER_URL/$REPOSITORY/actions/runs/$RUN_ID" <<'SQL'
+
+          UPDATE public.system_restore_logs
+          SET
+            workflow_run_id = :'run_id'::bigint,
+            workflow_run_url = :'run_url',
+            updated_at = NOW()
+          WHERE id = :'restore_id'::uuid;
+
+          SQL
+
       - name: Validate production target
         shell: bash
         env:
@@ -119,16 +145,23 @@ jobs:
             exit 1
           fi
 
-          # Exclude operational backup and restore logs, including
-          # their indexes, constraints, policies, and RLS entries.
+          # Preserve operational backup and restore log objects.
           awk '
             /^[0-9]+;/ {
               entry = $0
 
               if (
-                entry ~ / (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_backup_logs([[:space:]]|$)/ ||
-                entry ~ / INDEX public idx_system_backup_logs_[^[:space:]]+/ ||
-                entry ~ / (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_restore_logs([[:space:]]|$)/
+                entry ~ / TABLE public system_backup_logs / ||
+                entry ~ / TABLE DATA public system_backup_logs / ||
+                entry ~ / CONSTRAINT public system_backup_logs / ||
+                entry ~ / POLICY public system_backup_logs / ||
+                entry ~ / ROW SECURITY public system_backup_logs / ||
+                entry ~ / INDEX public idx_system_backup_logs_/ ||
+                entry ~ / TABLE public system_restore_logs / ||
+                entry ~ / TABLE DATA public system_restore_logs / ||
+                entry ~ / CONSTRAINT public system_restore_logs / ||
+                entry ~ / POLICY public system_restore_logs / ||
+                entry ~ / ROW SECURITY public system_restore_logs /
               ) {
                 print ";" entry
                 next
