@@ -82,6 +82,19 @@ jobs:
 
           echo "Database dump validation successful."
 
+      - name: Remove staging restore log dependency
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -c "ALTER TABLE IF EXISTS public.system_restore_logs DROP CONSTRAINT IF EXISTS system_restore_logs_backup_id_fkey;"
+
+          echo "Staging restore log dependency cleared."
+
       - name: Restore public schema to staging
         shell: bash
         env:
