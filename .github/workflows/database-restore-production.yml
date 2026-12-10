@@ -62,6 +62,29 @@ jobs:
 
           echo "Production target verified."
 
+      - name: Validate recovery inputs
+        shell: bash
+        env:
+          RESTORE_ID: ${{ inputs.restore_id }}
+          BACKUP_ID: ${{ inputs.backup_id }}
+          BACKUP_RUN_ID: ${{ inputs.backup_workflow_run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          REQUESTED_BY: ${{ inputs.requested_by }}
+        run: |
+          set -euo pipefail
+
+          [[ "$RESTORE_ID" =~ ^[0-9a-fA-F-]{36}$ ]]
+          [[ "$BACKUP_ID" =~ ^[0-9a-fA-F-]{36}$ ]]
+          [[ "$REQUESTED_BY" =~ ^[0-9a-fA-F-]{36}$ ]]
+          [[ "$BACKUP_RUN_ID" =~ ^[0-9]+$ ]]
+
+          if [ -z "$ARTIFACT_NAME" ]; then
+            echo "Artifact name is missing."
+            exit 1
+          fi
+
+          echo "Recovery inputs validated."
+
       - name: Record workflow run
         shell: bash
         env:
@@ -85,23 +108,6 @@ jobs:
             updated_at = NOW()
           WHERE id = :'restore_id'::uuid;
           SQL
-
-      - name: Validate recovery inputs
-        shell: bash
-        env:
-          RESTORE_ID: ${{ inputs.restore_id }}
-          BACKUP_ID: ${{ inputs.backup_id }}
-          BACKUP_RUN_ID: ${{ inputs.backup_workflow_run_id }}
-          REQUESTED_BY: ${{ inputs.requested_by }}
-        run: |
-          set -euo pipefail
-
-          [[ "$RESTORE_ID" =~ ^[0-9a-fA-F-]{36}$ ]]
-          [[ "$BACKUP_ID" =~ ^[0-9a-fA-F-]{36}$ ]]
-          [[ "$REQUESTED_BY" =~ ^[0-9a-fA-F-]{36}$ ]]
-          [[ "$BACKUP_RUN_ID" =~ ^[0-9]+$ ]]
-
-          echo "Recovery inputs validated."
 
       - name: Download selected backup artifact
         uses: actions/download-artifact@v4
@@ -157,7 +163,8 @@ jobs:
                   entry ~ / TABLE DATA public system_restore_logs / ||
                   entry ~ / CONSTRAINT public system_restore_logs / ||
                   entry ~ / POLICY public system_restore_logs / ||
-                  entry ~ / ROW SECURITY public system_restore_logs /) {
+                  entry ~ / ROW SECURITY public system_restore_logs / ||
+                  entry ~ / FUNCTION public sync_last_login/) {
                 print ";" entry
                 next
               }
@@ -181,8 +188,13 @@ jobs:
             exit 1
           fi
 
+          if grep -Eq '^[0-9]+;.* FUNCTION public sync_last_login' /tmp/backup-toc-filtered.txt; then
+            echo "Failed to exclude sync_last_login()."
+            exit 1
+          fi
+
           echo "Database dump validated."
-          echo "Operational log tables will be preserved."
+          echo "Operational logs and sync_last_login() will be preserved."
 
           echo "DUMP_FILE=$DUMP_FILE" >> "$GITHUB_ENV"
 
@@ -269,7 +281,7 @@ jobs:
           \endif
           SQL
 
-      - name: Save all policies dependent on public relations
+      - name: Save and temporarily remove dependent RLS policies
         id: pause_dependent_policies
         shell: bash
         env:
@@ -282,9 +294,6 @@ jobs:
 
           : > "$POLICY_FILE"
           : > "$VERIFY_FILE"
-
-          # Save the original definitions of every policy in any schema
-          # that has a direct catalog dependency on a public relation.
 
           psql "$DATABASE_URL" \
             -X -q -A -t \
@@ -361,8 +370,6 @@ jobs:
 
           echo "Saved $POLICY_COUNT dependent policies."
 
-          # Generate verification checks from the same saved policy set.
-
           psql "$DATABASE_URL" \
             -X -q -A -t \
             -v ON_ERROR_STOP=1 <<'SQL' > "$VERIFY_FILE"
@@ -421,9 +428,6 @@ jobs:
             exit 1
           fi
 
-          # Remove all policies that directly depend on public relations.
-          # This includes policies attached to storage.objects.
-
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 <<'SQL'
           DO $$
@@ -466,8 +470,8 @@ jobs:
           $$;
           SQL
 
-          echo "All policies dependent on public relations have been temporarily removed."
           echo "DEPENDENT_POLICY_COUNT=$POLICY_COUNT" >> "$GITHUB_ENV"
+          echo "All dependent policies temporarily removed."
 
       - name: Restore public schema
         id: restore
@@ -494,7 +498,7 @@ jobs:
 
       - name: Recreate and verify dependent RLS policies
         id: restore_dependent_policies
-        if: always()
+        if: always() && steps.pause_dependent_policies.outcome == 'success'
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
@@ -504,13 +508,8 @@ jobs:
           POLICY_FILE="/tmp/tanikala-dependent-policies.sql"
           VERIFY_FILE="/tmp/tanikala-dependent-policies-verify.sql"
 
-          if [ ! -f "$POLICY_FILE" ] || [ ! -f "$VERIFY_FILE" ]; then
+          if [ ! -s "$POLICY_FILE" ] || [ ! -s "$VERIFY_FILE" ]; then
             echo "Saved policy definitions or verification script are missing."
-            exit 1
-          fi
-
-          if [ ! -s "$POLICY_FILE" ]; then
-            echo "Saved policy definitions are empty."
             exit 1
           fi
 
@@ -525,8 +524,6 @@ jobs:
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 \
             -f "$VERIFY_FILE"
-
-          # Verify important Supabase and Tanikala relations.
 
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 <<'SQL'
@@ -543,11 +540,15 @@ jobs:
             IF to_regclass('storage.objects') IS NULL THEN
               RAISE EXCEPTION 'storage.objects is missing.';
             END IF;
+
+            IF to_regprocedure('public.sync_last_login()') IS NULL THEN
+              RAISE EXCEPTION 'public.sync_last_login() is missing.';
+            END IF;
           END
           $$;
           SQL
 
-          echo "All saved dependent policies have been recreated and verified."
+          echo "Dependent policies recreated and verified."
 
       - name: Update recovery result
         if: always()
@@ -585,3 +586,7 @@ jobs:
             error_message = NULLIF(:'error_message', '')
           WHERE id = :'restore_id'::uuid;
           SQL
+
+          if [ "$STATUS" != "completed" ]; then
+            exit 1
+          fi
