@@ -43,6 +43,25 @@ jobs:
       image: postgres:17
 
     steps:
+      - name: Validate production target
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DATABASE_URL" ]; then
+            echo "Production database secret is missing."
+            exit 1
+          fi
+
+          if [[ "$DATABASE_URL" != *"atatxxwupdohxznwilak"* ]]; then
+            echo "Production target validation failed."
+            exit 1
+          fi
+
+          echo "Production target verified."
+
       - name: Record workflow run
         shell: bash
         env:
@@ -66,25 +85,6 @@ jobs:
             updated_at = NOW()
           WHERE id = :'restore_id'::uuid;
           SQL
-
-      - name: Validate production target
-        shell: bash
-        env:
-          DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "$DATABASE_URL" ]; then
-            echo "Production database secret is missing."
-            exit 1
-          fi
-
-          if [[ "$DATABASE_URL" != *"atatxxwupdohxznwilak"* ]]; then
-            echo "Production database validation failed."
-            exit 1
-          fi
-
-          echo "Production target verified."
 
       - name: Validate recovery inputs
         shell: bash
@@ -134,18 +134,19 @@ jobs:
           fi
 
           if ! grep -Eq ' TABLE public system_backup_logs ' /tmp/backup-toc.txt; then
-            echo "Expected system_backup_logs table entry was not found."
+            echo "system_backup_logs table entry not found."
             exit 1
           fi
 
           if ! grep -Eq ' TABLE DATA public system_backup_logs ' /tmp/backup-toc.txt; then
-            echo "Expected system_backup_logs data entry was not found."
+            echo "system_backup_logs data entry not found."
             exit 1
           fi
 
           awk '
             /^[0-9]+;/ {
               entry = $0
+
               if (entry ~ / TABLE public system_backup_logs / ||
                   entry ~ / TABLE DATA public system_backup_logs / ||
                   entry ~ / CONSTRAINT public system_backup_logs / ||
@@ -161,6 +162,7 @@ jobs:
                 next
               }
             }
+
             { print }
           ' /tmp/backup-toc.txt > /tmp/backup-toc-filtered.txt
 
@@ -170,12 +172,12 @@ jobs:
           fi
 
           if grep -Eq '^[0-9]+;.* (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_backup_logs([[:space:]]|$)|^[0-9]+;.* INDEX public idx_system_backup_logs_' /tmp/backup-toc-filtered.txt; then
-            echo "Failed to exclude system_backup_logs entries."
+            echo "Failed to exclude system_backup_logs."
             exit 1
           fi
 
           if grep -Eq '^[0-9]+;.* (TABLE|TABLE DATA|CONSTRAINT|POLICY|ROW SECURITY) public system_restore_logs([[:space:]]|$)' /tmp/backup-toc-filtered.txt; then
-            echo "Failed to exclude system_restore_logs entries."
+            echo "Failed to exclude system_restore_logs."
             exit 1
           fi
 
@@ -267,21 +269,27 @@ jobs:
           \endif
           SQL
 
-      - name: Save and temporarily remove dependent Storage policies
-        id: pause_storage_policies
+      - name: Save all dependent RLS policies
+        id: pause_dependent_policies
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
         run: |
           set -euo pipefail
 
-          POLICY_FILE="/tmp/tanikala-storage-policies.sql"
+          POLICY_FILE="/tmp/tanikala-dependent-policies.sql"
+          VERIFY_FILE="/tmp/tanikala-dependent-policies-verify.sql"
+
           : > "$POLICY_FILE"
+          : > "$VERIFY_FILE"
+
+          # Save complete policy definitions from every schema/table
+          # that has a direct catalog dependency on staff_accounts.
 
           psql "$DATABASE_URL" \
             -X -q -A -t \
             -v ON_ERROR_STOP=1 <<'SQL' > "$POLICY_FILE"
-          SELECT
+          SELECT DISTINCT
             format(
               'DROP POLICY IF EXISTS %I ON %I.%I;',
               pp.policyname,
@@ -307,7 +315,7 @@ jobs:
                   END,
                   ', '
                 )
-                FROM unnest(pp.roles) AS role_name
+                FROM unnest(pp.roles) AS roles(role_name)
               ),
               CASE
                 WHEN pp.qual IS NOT NULL
@@ -321,23 +329,91 @@ jobs:
               END
             )
           FROM pg_policies pp
-          WHERE pp.schemaname = 'storage'
-            AND pp.tablename = 'objects'
-            AND EXISTS (
+          WHERE EXISTS (
+            SELECT 1
+            FROM pg_policy pol
+            JOIN pg_class policy_table
+              ON policy_table.oid = pol.polrelid
+            JOIN pg_namespace policy_schema
+              ON policy_schema.oid = policy_table.relnamespace
+            JOIN pg_depend dep
+              ON dep.classid = 'pg_policy'::regclass
+             AND dep.objid = pol.oid
+            WHERE policy_schema.nspname = pp.schemaname
+              AND policy_table.relname = pp.tablename
+              AND pol.polname = pp.policyname
+              AND dep.refclassid = 'pg_class'::regclass
+              AND dep.refobjid = 'public.staff_accounts'::regclass
+          )
+          ORDER BY 1;
+          SQL
+
+          POLICY_COUNT="$(grep -c '^DROP POLICY IF EXISTS' "$POLICY_FILE" || true)"
+
+          if [ "$POLICY_COUNT" -eq 0 ]; then
+            echo "No dependent policies were saved. Refusing to continue."
+            exit 1
+          fi
+
+          echo "Saved $POLICY_COUNT dependent RLS policies."
+
+          # Generate a verification script for every saved policy.
+
+          psql "$DATABASE_URL" \
+            -X -q -A -t \
+            -v ON_ERROR_STOP=1 <<'SQL' > "$VERIFY_FILE"
+          SELECT
+            'DO $verify$ BEGIN '
+            || string_agg(
+              format(
+                'IF NOT EXISTS (
+                  SELECT 1 FROM pg_policies
+                  WHERE schemaname = %L
+                    AND tablename = %L
+                    AND policyname = %L
+                ) THEN
+                  RAISE EXCEPTION %L;
+                END IF;',
+                pp.schemaname,
+                pp.tablename,
+                pp.policyname,
+                'Missing restored policy: ' || pp.schemaname || '.' ||
+                  pp.tablename || '.' || pp.policyname
+              ),
+              ' '
+            )
+            || ' END $verify$;'
+          FROM (
+            SELECT DISTINCT
+              pp.schemaname,
+              pp.tablename,
+              pp.policyname
+            FROM pg_policies pp
+            WHERE EXISTS (
               SELECT 1
               FROM pg_policy pol
+              JOIN pg_class policy_table
+                ON policy_table.oid = pol.polrelid
+              JOIN pg_namespace policy_schema
+                ON policy_schema.oid = policy_table.relnamespace
               JOIN pg_depend dep
                 ON dep.classid = 'pg_policy'::regclass
                AND dep.objid = pol.oid
-              WHERE pol.polrelid = 'storage.objects'::regclass
+              WHERE policy_schema.nspname = pp.schemaname
+                AND policy_table.relname = pp.tablename
                 AND pol.polname = pp.policyname
+                AND dep.refclassid = 'pg_class'::regclass
                 AND dep.refobjid = 'public.staff_accounts'::regclass
             )
-          ORDER BY pp.policyname;
+          ) pp;
           SQL
 
-          echo "Saved Storage policy definitions:"
-          cat "$POLICY_FILE"
+          if [ ! -s "$VERIFY_FILE" ]; then
+            echo "Policy verification script was not generated."
+            exit 1
+          fi
+
+          # Drop all policies that directly depend on staff_accounts.
 
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 <<'SQL'
@@ -346,27 +422,39 @@ jobs:
             policy_record RECORD;
           BEGIN
             FOR policy_record IN
-              SELECT pol.polname
+              SELECT DISTINCT
+                policy_schema.nspname AS schema_name,
+                policy_table.relname AS table_name,
+                pol.polname AS policy_name
               FROM pg_policy pol
+              JOIN pg_class policy_table
+                ON policy_table.oid = pol.polrelid
+              JOIN pg_namespace policy_schema
+                ON policy_schema.oid = policy_table.relnamespace
               JOIN pg_depend dep
                 ON dep.classid = 'pg_policy'::regclass
                AND dep.objid = pol.oid
-              WHERE pol.polrelid = 'storage.objects'::regclass
+              WHERE dep.refclassid = 'pg_class'::regclass
                 AND dep.refobjid = 'public.staff_accounts'::regclass
             LOOP
               EXECUTE format(
-                'DROP POLICY IF EXISTS %I ON storage.objects',
-                policy_record.polname
+                'DROP POLICY IF EXISTS %I ON %I.%I',
+                policy_record.policy_name,
+                policy_record.schema_name,
+                policy_record.table_name
               );
 
-              RAISE NOTICE 'Temporarily removed Storage policy: %',
-                policy_record.polname;
+              RAISE NOTICE 'Temporarily removed policy: %.%.%',
+                policy_record.schema_name,
+                policy_record.table_name,
+                policy_record.policy_name;
             END LOOP;
           END
           $$;
           SQL
 
-          echo "Dependent Storage policies temporarily removed."
+          echo "All identified dependent policies temporarily removed."
+          echo "DEPENDENT_POLICY_COUNT=$POLICY_COUNT" >> "$GITHUB_ENV"
 
       - name: Restore public schema
         id: restore
@@ -391,8 +479,8 @@ jobs:
 
           echo "Public schema restore completed."
 
-      - name: Recreate original Storage policies
-        id: restore_storage_policies
+      - name: Recreate and verify dependent RLS policies
+        id: restore_dependent_policies
         if: always()
         shell: bash
         env:
@@ -400,41 +488,49 @@ jobs:
         run: |
           set -euo pipefail
 
-          POLICY_FILE="/tmp/tanikala-storage-policies.sql"
+          POLICY_FILE="/tmp/tanikala-dependent-policies.sql"
+          VERIFY_FILE="/tmp/tanikala-dependent-policies-verify.sql"
 
-          if [ ! -f "$POLICY_FILE" ]; then
-            echo "Saved Storage policy definitions not found."
+          if [ ! -f "$POLICY_FILE" ] || [ ! -f "$VERIFY_FILE" ]; then
+            echo "Saved policy definitions or verification script are missing."
             exit 1
           fi
 
-          if [ -s "$POLICY_FILE" ]; then
-            echo "Recreating original Storage policies..."
-
-            psql "$DATABASE_URL" \
-              -v ON_ERROR_STOP=1 \
-              -f "$POLICY_FILE"
-
-            echo "Storage policies recreated."
-          else
-            echo "No dependent Storage policies needed to be recreated."
+          if [ ! -s "$POLICY_FILE" ]; then
+            echo "Saved policy definitions are empty."
+            exit 1
           fi
+
+          echo "Recreating dependent RLS policies..."
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -f "$POLICY_FILE"
+
+          echo "Verifying restored RLS policies..."
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -f "$VERIFY_FILE"
+
+          # Verify required relations still exist.
 
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 <<'SQL'
           DO $$
           BEGIN
-            IF to_regclass('storage.objects') IS NULL THEN
-              RAISE EXCEPTION 'storage.objects is missing.';
-            END IF;
-
             IF to_regclass('public.staff_accounts') IS NULL THEN
               RAISE EXCEPTION 'public.staff_accounts is missing.';
+            END IF;
+
+            IF to_regclass('storage.objects') IS NULL THEN
+              RAISE EXCEPTION 'storage.objects is missing.';
             END IF;
           END
           $$;
           SQL
 
-          echo "Storage dependency verification completed."
+          echo "All saved dependent policies have been recreated and verified."
 
       - name: Update recovery result
         if: always()
@@ -443,8 +539,8 @@ jobs:
           DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
           RESTORE_ID: ${{ inputs.restore_id }}
           RESTORE_OUTCOME: ${{ steps.restore.outcome }}
-          POLICY_PAUSE_OUTCOME: ${{ steps.pause_storage_policies.outcome }}
-          POLICY_RESTORE_OUTCOME: ${{ steps.restore_storage_policies.outcome }}
+          POLICY_PAUSE_OUTCOME: ${{ steps.pause_dependent_policies.outcome }}
+          POLICY_RESTORE_OUTCOME: ${{ steps.restore_dependent_policies.outcome }}
         run: |
           set -euo pipefail
 
@@ -455,7 +551,7 @@ jobs:
             ERROR_MESSAGE=""
           else
             STATUS="failed"
-            ERROR_MESSAGE="Production restore or Storage policy recovery failed. Check GitHub Actions logs."
+            ERROR_MESSAGE="Production restore or dependent RLS policy recovery failed. Check GitHub Actions logs."
           fi
 
           psql "$DATABASE_URL" \
