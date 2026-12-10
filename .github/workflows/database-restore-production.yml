@@ -1,3 +1,4 @@
+
 name: Tanikala Database Restore (Production)
 
 "on":
@@ -266,6 +267,99 @@ jobs:
           \endif
           SQL
 
+      - name: Save and temporarily remove dependent Storage policies
+        id: pause_storage_policies
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+
+          POLICY_FILE="/tmp/tanikala-storage-policies.sql"
+          : > "$POLICY_FILE"
+
+          psql "$DATABASE_URL" \
+            -X -q -A -t \
+            -v ON_ERROR_STOP=1 <<'SQL' > "$POLICY_FILE"
+          SELECT format(
+            'CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s%s%s;',
+            pp.policyname,
+            pp.schemaname,
+            pp.tablename,
+            CASE pp.permissive
+              WHEN 'PERMISSIVE' THEN 'PERMISSIVE'
+              ELSE 'RESTRICTIVE'
+            END,
+            pp.cmd,
+            (
+              SELECT string_agg(
+                CASE
+                  WHEN role_name = 'public' THEN 'PUBLIC'
+                  ELSE quote_ident(role_name)
+                END,
+                ', '
+              )
+              FROM unnest(pp.roles) AS role_name
+            ),
+            CASE
+              WHEN pp.qual IS NOT NULL
+              THEN ' USING (' || pp.qual || ')'
+              ELSE ''
+            END,
+            CASE
+              WHEN pp.with_check IS NOT NULL
+              THEN ' WITH CHECK (' || pp.with_check || ')'
+              ELSE ''
+            END
+          )
+          FROM pg_policies pp
+          WHERE pp.schemaname = 'storage'
+            AND pp.tablename = 'objects'
+            AND EXISTS (
+              SELECT 1
+              FROM pg_policy pol
+              JOIN pg_depend dep
+                ON dep.classid = 'pg_policy'::regclass
+               AND dep.objid = pol.oid
+              WHERE pol.polrelid = 'storage.objects'::regclass
+                AND pol.polname = pp.policyname
+                AND dep.refobjid = 'public.staff_accounts'::regclass
+            )
+          ORDER BY pp.policyname;
+          SQL
+
+          echo "Saved policy definitions:"
+          cat "$POLICY_FILE"
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            policy_record RECORD;
+          BEGIN
+            FOR policy_record IN
+              SELECT pol.polname
+              FROM pg_policy pol
+              JOIN pg_depend dep
+                ON dep.classid = 'pg_policy'::regclass
+               AND dep.objid = pol.oid
+              WHERE pol.polrelid = 'storage.objects'::regclass
+                AND dep.refobjid = 'public.staff_accounts'::regclass
+            LOOP
+              EXECUTE format(
+                'DROP POLICY %I ON storage.objects',
+                policy_record.polname
+              );
+
+              RAISE NOTICE 'Temporarily removed Storage policy: %',
+                policy_record.polname;
+            END LOOP;
+          END
+          $$;
+          SQL
+
+          echo "Dependent Storage policies temporarily removed."
+
       - name: Restore public schema
         id: restore
         shell: bash
@@ -289,6 +383,51 @@ jobs:
 
           echo "Public schema restore completed."
 
+      - name: Recreate original Storage policies
+        id: restore_storage_policies
+        if: always()
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+
+          POLICY_FILE="/tmp/tanikala-storage-policies.sql"
+
+          if [ ! -f "$POLICY_FILE" ]; then
+            echo "No saved Storage policy definitions were found."
+            exit 0
+          fi
+
+          if [ -s "$POLICY_FILE" ]; then
+            echo "Recreating original Storage policies..."
+
+            psql "$DATABASE_URL" \
+              -v ON_ERROR_STOP=1 \
+              -f "$POLICY_FILE"
+
+            echo "Storage policies recreated."
+          else
+            echo "No dependent Storage policies needed to be recreated."
+          fi
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF to_regclass('storage.objects') IS NULL THEN
+              RAISE EXCEPTION 'storage.objects is missing.';
+            END IF;
+
+            IF to_regclass('public.staff_accounts') IS NULL THEN
+              RAISE EXCEPTION 'public.staff_accounts is missing.';
+            END IF;
+          END
+          $$;
+          SQL
+
+          echo "Storage dependency verification completed."
+
       - name: Update recovery result
         if: always()
         shell: bash
@@ -296,29 +435,32 @@ jobs:
           DATABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
           RESTORE_ID: ${{ inputs.restore_id }}
           RESTORE_OUTCOME: ${{ steps.restore.outcome }}
+          POLICY_PAUSE_OUTCOME: ${{ steps.pause_storage_policies.outcome }}
+          POLICY_RESTORE_OUTCOME: ${{ steps.restore_storage_policies.outcome }}
         run: |
           set -euo pipefail
 
-          if [ "$RESTORE_OUTCOME" = "success" ]; then
+          if [ "$RESTORE_OUTCOME" = "success" ] &&
+             [ "$POLICY_PAUSE_OUTCOME" = "success" ] &&
+             [ "$POLICY_RESTORE_OUTCOME" = "success" ]; then
             STATUS="completed"
+            ERROR_MESSAGE=""
           else
             STATUS="failed"
+            ERROR_MESSAGE="Production restore or Storage policy recovery failed. Check GitHub Actions logs."
           fi
 
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 \
             -v restore_id="$RESTORE_ID" \
-            -v status="$STATUS" <<'SQL'
+            -v status="$STATUS" \
+            -v error_message="$ERROR_MESSAGE" <<'SQL'
           UPDATE public.system_restore_logs
           SET
             status = :'status',
             database_status = :'status',
             completed_at = NOW(),
             updated_at = NOW(),
-            error_message = CASE
-              WHEN :'status' = 'failed'
-              THEN 'Production restore workflow failed. Check GitHub Actions logs.'
-              ELSE NULL
-            END
+            error_message = NULLIF(:'error_message', '')
           WHERE id = :'restore_id'::uuid;
           SQL
