@@ -281,37 +281,45 @@ jobs:
           psql "$DATABASE_URL" \
             -X -q -A -t \
             -v ON_ERROR_STOP=1 <<'SQL' > "$POLICY_FILE"
-          SELECT format(
-            'CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s%s%s;',
-            pp.policyname,
-            pp.schemaname,
-            pp.tablename,
-            CASE pp.permissive
-              WHEN 'PERMISSIVE' THEN 'PERMISSIVE'
-              ELSE 'RESTRICTIVE'
-            END,
-            pp.cmd,
-            (
-              SELECT string_agg(
-                CASE
-                  WHEN role_name = 'public' THEN 'PUBLIC'
-                  ELSE quote_ident(role_name)
-                END,
-                ', '
-              )
-              FROM unnest(pp.roles) AS role_name
-            ),
-            CASE
-              WHEN pp.qual IS NOT NULL
-              THEN ' USING (' || pp.qual || ')'
-              ELSE ''
-            END,
-            CASE
-              WHEN pp.with_check IS NOT NULL
-              THEN ' WITH CHECK (' || pp.with_check || ')'
-              ELSE ''
-            END
-          )
+          SELECT
+            format(
+              'DROP POLICY IF EXISTS %I ON %I.%I;',
+              pp.policyname,
+              pp.schemaname,
+              pp.tablename
+            )
+            || E'\n' ||
+            format(
+              'CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s%s%s;',
+              pp.policyname,
+              pp.schemaname,
+              pp.tablename,
+              CASE pp.permissive
+                WHEN 'PERMISSIVE' THEN 'PERMISSIVE'
+                ELSE 'RESTRICTIVE'
+              END,
+              pp.cmd,
+              (
+                SELECT string_agg(
+                  CASE
+                    WHEN role_name = 'public' THEN 'PUBLIC'
+                    ELSE quote_ident(role_name)
+                  END,
+                  ', '
+                )
+                FROM unnest(pp.roles) AS role_name
+              ),
+              CASE
+                WHEN pp.qual IS NOT NULL
+                THEN ' USING (' || pp.qual || ')'
+                ELSE ''
+              END,
+              CASE
+                WHEN pp.with_check IS NOT NULL
+                THEN ' WITH CHECK (' || pp.with_check || ')'
+                ELSE ''
+              END
+            )
           FROM pg_policies pp
           WHERE pp.schemaname = 'storage'
             AND pp.tablename = 'objects'
@@ -328,7 +336,7 @@ jobs:
           ORDER BY pp.policyname;
           SQL
 
-          echo "Saved policy definitions:"
+          echo "Saved Storage policy definitions:"
           cat "$POLICY_FILE"
 
           psql "$DATABASE_URL" \
@@ -347,7 +355,7 @@ jobs:
                 AND dep.refobjid = 'public.staff_accounts'::regclass
             LOOP
               EXECUTE format(
-                'DROP POLICY %I ON storage.objects',
+                'DROP POLICY IF EXISTS %I ON storage.objects',
                 policy_record.polname
               );
 
@@ -395,8 +403,8 @@ jobs:
           POLICY_FILE="/tmp/tanikala-storage-policies.sql"
 
           if [ ! -f "$POLICY_FILE" ]; then
-            echo "No saved Storage policy definitions were found."
-            exit 0
+            echo "Saved Storage policy definitions not found."
+            exit 1
           fi
 
           if [ -s "$POLICY_FILE" ]; then
