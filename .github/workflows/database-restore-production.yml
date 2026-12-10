@@ -269,7 +269,7 @@ jobs:
           \endif
           SQL
 
-      - name: Save all dependent RLS policies
+      - name: Save all policies dependent on public relations
         id: pause_dependent_policies
         shell: bash
         env:
@@ -283,8 +283,8 @@ jobs:
           : > "$POLICY_FILE"
           : > "$VERIFY_FILE"
 
-          # Save complete policy definitions from every schema/table
-          # that has a direct catalog dependency on staff_accounts.
+          # Save the original definitions of every policy in any schema
+          # that has a direct catalog dependency on a public relation.
 
           psql "$DATABASE_URL" \
             -X -q -A -t \
@@ -313,7 +313,7 @@ jobs:
                     WHEN role_name = 'public' THEN 'PUBLIC'
                     ELSE quote_ident(role_name)
                   END,
-                  ', '
+                  ', ' ORDER BY role_name
                 )
                 FROM unnest(pp.roles) AS roles(role_name)
               ),
@@ -339,11 +339,15 @@ jobs:
             JOIN pg_depend dep
               ON dep.classid = 'pg_policy'::regclass
              AND dep.objid = pol.oid
+            JOIN pg_class referenced_table
+              ON referenced_table.oid = dep.refobjid
+            JOIN pg_namespace referenced_schema
+              ON referenced_schema.oid = referenced_table.relnamespace
             WHERE policy_schema.nspname = pp.schemaname
               AND policy_table.relname = pp.tablename
               AND pol.polname = pp.policyname
               AND dep.refclassid = 'pg_class'::regclass
-              AND dep.refobjid = 'public.staff_accounts'::regclass
+              AND referenced_schema.nspname = 'public'
           )
           ORDER BY 1;
           SQL
@@ -355,9 +359,9 @@ jobs:
             exit 1
           fi
 
-          echo "Saved $POLICY_COUNT dependent RLS policies."
+          echo "Saved $POLICY_COUNT dependent policies."
 
-          # Generate a verification script for every saved policy.
+          # Generate verification checks from the same saved policy set.
 
           psql "$DATABASE_URL" \
             -X -q -A -t \
@@ -374,11 +378,11 @@ jobs:
                 ) THEN
                   RAISE EXCEPTION %L;
                 END IF;',
-                pp.schemaname,
-                pp.tablename,
-                pp.policyname,
-                'Missing restored policy: ' || pp.schemaname || '.' ||
-                  pp.tablename || '.' || pp.policyname
+                saved.schemaname,
+                saved.tablename,
+                saved.policyname,
+                'Missing restored policy: ' || saved.schemaname || '.' ||
+                  saved.tablename || '.' || saved.policyname
               ),
               ' '
             )
@@ -399,13 +403,17 @@ jobs:
               JOIN pg_depend dep
                 ON dep.classid = 'pg_policy'::regclass
                AND dep.objid = pol.oid
+              JOIN pg_class referenced_table
+                ON referenced_table.oid = dep.refobjid
+              JOIN pg_namespace referenced_schema
+                ON referenced_schema.oid = referenced_table.relnamespace
               WHERE policy_schema.nspname = pp.schemaname
                 AND policy_table.relname = pp.tablename
                 AND pol.polname = pp.policyname
                 AND dep.refclassid = 'pg_class'::regclass
-                AND dep.refobjid = 'public.staff_accounts'::regclass
+                AND referenced_schema.nspname = 'public'
             )
-          ) pp;
+          ) saved;
           SQL
 
           if [ ! -s "$VERIFY_FILE" ]; then
@@ -413,7 +421,8 @@ jobs:
             exit 1
           fi
 
-          # Drop all policies that directly depend on staff_accounts.
+          # Remove all policies that directly depend on public relations.
+          # This includes policies attached to storage.objects.
 
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 <<'SQL'
@@ -434,8 +443,12 @@ jobs:
               JOIN pg_depend dep
                 ON dep.classid = 'pg_policy'::regclass
                AND dep.objid = pol.oid
+              JOIN pg_class referenced_table
+                ON referenced_table.oid = dep.refobjid
+              JOIN pg_namespace referenced_schema
+                ON referenced_schema.oid = referenced_table.relnamespace
               WHERE dep.refclassid = 'pg_class'::regclass
-                AND dep.refobjid = 'public.staff_accounts'::regclass
+                AND referenced_schema.nspname = 'public'
             LOOP
               EXECUTE format(
                 'DROP POLICY IF EXISTS %I ON %I.%I',
@@ -453,7 +466,7 @@ jobs:
           $$;
           SQL
 
-          echo "All identified dependent policies temporarily removed."
+          echo "All policies dependent on public relations have been temporarily removed."
           echo "DEPENDENT_POLICY_COUNT=$POLICY_COUNT" >> "$GITHUB_ENV"
 
       - name: Restore public schema
@@ -513,7 +526,7 @@ jobs:
             -v ON_ERROR_STOP=1 \
             -f "$VERIFY_FILE"
 
-          # Verify required relations still exist.
+          # Verify important Supabase and Tanikala relations.
 
           psql "$DATABASE_URL" \
             -v ON_ERROR_STOP=1 <<'SQL'
@@ -521,6 +534,10 @@ jobs:
           BEGIN
             IF to_regclass('public.staff_accounts') IS NULL THEN
               RAISE EXCEPTION 'public.staff_accounts is missing.';
+            END IF;
+
+            IF to_regclass('public.farm_manager_assignments') IS NULL THEN
+              RAISE EXCEPTION 'public.farm_manager_assignments is missing.';
             END IF;
 
             IF to_regclass('storage.objects') IS NULL THEN
